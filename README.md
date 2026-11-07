@@ -77,6 +77,8 @@ WARNING, you may need to build OpenCV with GSTREAMER support : https://docs.open
 A simple python wrapper for gstreamer fullscreen video decoding  
 ```python3 NoOSD``` 
 
+Uses GPU zero-copy display (vah265dec ! glimagesink) on GStreamer 1.24 or newer, xvimagesink otherwise. Add `xv` to the command line to force xvimagesink. Pipeline choices and measurements: [render_direct_pipeline.md](render_direct_pipeline.md)
+
 ## gs.c
 Same in C  
 

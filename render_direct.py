@@ -34,7 +34,100 @@ streamstats_csv = None
 
 StartOSDApp=False
 # for Intel HW acceleration
-SRC = 'udpsrc port=5600 caps="application/x-rtp, payload=97, media=(string)video, clock-rate=(int)90000, encoding-name=(string)H265" ! rtpjitterbuffer name=rtpjitterbuffer0 latency=100 mode=0 max-misorder-time=200 max-dropout-time=100 max-rtcp-rtp-time-diff=100 ! rtph265depay ! vaapih265dec ! videoconvert ! xvimagesink name=video_sink sync=false'
+#SRC = 'udpsrc port=5600 caps="application/x-rtp, payload=97, media=(string)video, clock-rate=(int)90000, encoding-name=(string)H265" ! rtpjitterbuffer name=rtpjitterbuffer0 latency=100 mode=0 max-misorder-time=200 max-dropout-time=100 max-rtcp-rtp-time-diff=100 ! rtph265depay ! vaapih265dec ! videoconvert ! xvimagesink name=video_sink sync=false'
+# The version above has no point where late video is dropped. Depay, decode, the download of the VAAPI surface and
+# the Xv upload all run in one thread behind the jitterbuffer, and when that thread falls below the stream rate
+# (CPU or memory-bandwidth load: msposd, recorder, NoMachine) the packets pile up in the jitterbuffer. latency=100
+# only sets how long it waits for a missing packet, not how much it stores, so the video falls behind and never
+# catches up: measured 2026-11-04 on a replayed 1080p57 stream, 2.2 s behind with 2 memory hogs and 4.8 s (up to
+# 8.6 s) with 3, while the unloaded latency was fine (2.6 ms). It also lost packets: the default ~200KB socket buffer
+# holds ~110 ms of a 15 Mbit/s stream, and on a 2-core tablet the receiver stalls for 200-420 ms under load, so the
+# kernel dropped packets and the picture turned green until the next keyframe (125-224 lost packets per 30 s).
+# Fix:
+# - leaky 1-frame queue after the decoder: a slow display drops whole decoded frames instead of stalling the decoder
+# - buffer-size: 4 MB socket buffer, no more kernel drops (needs net.core.rmem_max >= 4000000, otherwise the kernel
+#   caps it)
+# - latency=50 only matters when a packet is missing; in-order packets go straight through
+# Unloaded this costs ~0.3 ms and no measurable CPU.
+#
+# drop-on-latency=true -- not used here.
+# What it does: the jitterbuffer never holds more than `latency` ms of packets; when its output is held up for
+# longer, it throws the oldest packets away. Every lost packet damages a frame and everything that references it,
+# so the picture turns green until the next keyframe (0.3-1.5 s).
+# When it helps: only when the thread right behind the jitterbuffer (depay + decoder) falls behind the stream. Then
+# the jitterbuffer is where the backlog builds, and dropping there is the only thing that bounds the delay. That is
+# the case when the decoder thread does heavy work before the leaky queue: in ejo_wfb_stabilizer.py and
+# video_stabilizer.py the appsink makes the decoder download every frame to system memory itself (80% CPU under
+# load), and there it does cap the delay (~55 ms with 3 memory hogs instead of growing).
+# Why not here: the decoder thread only hands work to the GPU (~10% CPU). The download happens later, in the
+# display thread after the leaky queue, so a slow display drops whole decoded frames there and the jitterbuffer
+# stays empty -- drop-on-latency has nothing to bound and only drops packets in short stalls: 28-70 at every
+# pipeline start and 11-159 per 30 s under load, each one a green episode. Measured 2026-11-06, 45 s runs: the delay
+# was flat and the same with and without it on the 8-thread PC with 2-4 memory hogs and on the 2-core tablet with
+# 2 hogs, with 0 lost packets without it. Only a badly overloaded tablet (3 hogs, 38 fps), where even the light
+# decoder thread does not always get the CPU, showed swings of 45-190 ms (worst 0.4 s) that recover, vs ~38 ms
+# with drop-on-latency.
+# If it is ever needed (a much slower CPU, or heavy work added before the leaky queue), use a latency well above
+# the normal stalls (pipeline start ~70 ms, overload 200-400 ms), e.g. latency=300, so it only cuts in on real
+# overload. Previous version with drop-on-latency, as tested:
+#SRC_RX = (
+#    'udpsrc port=5600 buffer-size=4000000 caps="application/x-rtp, payload=97, media=(string)video, '
+#    'clock-rate=(int)90000, encoding-name=(string)H265" ! '
+#    'rtpjitterbuffer name=rtpjitterbuffer0 latency=50 mode=0 drop-on-latency=true '
+#    'max-misorder-time=200 max-dropout-time=100 max-rtcp-rtp-time-diff=100 ! '
+#    'rtph265depay ! '
+#)
+SRC_RX = (
+    'udpsrc port=5600 buffer-size=4000000 caps="application/x-rtp, payload=97, media=(string)video, '
+    'clock-rate=(int)90000, encoding-name=(string)H265" ! '
+    'rtpjitterbuffer name=rtpjitterbuffer0 latency=50 mode=0 '
+    'max-misorder-time=200 max-dropout-time=100 max-rtcp-rtp-time-diff=100 ! '
+    'rtph265depay ! '
+)
+LEAKY_QUEUE = 'queue max-size-buffers=1 max-size-bytes=0 max-size-time=0 leaky=downstream ! '
+
+# Two display paths, picked at startup by select_src() below.
+#
+# Xv: xvimagesink only accepts frames in system memory, so every frame is downloaded from the GPU (one vaGetImage
+# per frame, 2.7 ms unloaded, 13 ms under memory-bandwidth load) and copied again into the Xv image, which Xorg then
+# uploads back to the GPU. Works on every GStreamer version.
+SRC_XV = SRC_RX + 'vaapih265dec ! ' + LEAKY_QUEUE + 'videoconvert ! xvimagesink name=video_sink sync=false'
+#
+# GL zero-copy: from GStreamer 1.24 vah265dec hands the frame to glimagesink as a DMABuf (format DMA_DRM, with the
+# tiling modifier) that GL imports directly, so the frame never touches system memory. Measured 2026-11-06 on the
+# 1.24 tablet (m3-8100Y, 1080p57 replay): idle CPU 41% + Xorg 23% vs 45% + 28% for Xv; with 2 memory hogs 56-57 fps
+# vs 50-52 for Xv. On 1.22 glupload has no DRM-modifier support: with EGL the tiled DMABuf is read as linear and
+# the picture is garbled (horizontal stripes, checked 2026-11-06), with GLX the frame is downloaded and uploaded
+# again, which costs more CPU than Xv. So it is only used from 1.24 on.
+# The DMABuf import needs EGL; tested with GLES2 as well.
+SRC_GL = SRC_RX + 'h265parse ! vah265dec ! ' + LEAKY_QUEUE + 'glimagesink name=video_sink sync=false'
+
+def select_src():
+    """GL zero-copy on GStreamer >= 1.24 when its elements exist, Xv otherwise.
+    'xv' on the command line forces Xv; 'gl' forces GL, but never below 1.24 (garbled picture there)."""
+    Gst.init(None)
+    version = Gst.version()
+    have_gl = all(Gst.ElementFactory.find(name) for name in ('h265parse', 'vah265dec', 'glimagesink'))
+    if 'xv' in sys.argv:
+        use_gl, why = False, "forced by 'xv'"
+    elif 'gl' in sys.argv and version[:2] >= (1, 24):
+        use_gl, why = True, "forced by 'gl'"
+    elif version[:2] < (1, 24):
+        if 'gl' in sys.argv:
+            print("'gl' ignored: the DMABuf import gives a garbled picture before GStreamer 1.24")
+        use_gl, why = False, "GStreamer older than 1.24"
+    elif not have_gl:
+        use_gl, why = False, "h265parse/vah265dec/glimagesink missing"
+    else:
+        use_gl, why = True, "GStreamer 1.24 or newer"
+    if use_gl:
+        # Read when the GL display is created, i.e. later, at pipeline start. setdefault keeps a value from the shell.
+        os.environ.setdefault('GST_GL_PLATFORM', 'egl')
+        os.environ.setdefault('GST_GL_API', 'gles2')
+    print(f"GStreamer {'.'.join(map(str, version[:3]))}: {'GL zero-copy' if use_gl else 'Xv'} display ({why})")
+    return SRC_GL if use_gl else SRC_XV
+
+SRC = select_src()
 
 #No SOUND no rtpjitterbuffer needed
 #SRC = 'udpsrc port=5600 caps="application/x-rtp, payload=(int)97, media=(string)video, clock-rate=(int)90000, encoding-name=(string)H265" ! rtph265depay ! vaapih265dec ! videoconvert ! xvimagesink name=video_sink sync=false'
