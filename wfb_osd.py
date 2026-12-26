@@ -100,8 +100,9 @@ class wfb_srv_osd(Gtk.Window):
                                     "snr_avg" :  ant.get('snr_avg', '') 
                                 }
 
-                            # Force the window to redraw
-                            self.queue_draw()
+                            # Redraw in the GTK thread: queue_draw() from this thread does not wake the GTK loop
+                            # (the panel froze in GPU_stabilizer mode, where nothing else wakes it); idle_add does.
+                            GLib.idle_add(self.queue_draw)
                             # Optional: print latest state for debugging
                             print("--- Antenna History (last 10) ---")
                             for ant_id, stats in self.antenna_history.items():
@@ -470,5 +471,6 @@ def ensure_single_instance():
 # Initialize GTK
 if __name__ == "__main__":
     #ensure_single_instance()
+    wfb_srv_osd._gtk_thread_started = True   # Gtk.main() runs below in the main thread, not a second one
     win = wfb_srv_osd()
     Gtk.main()
